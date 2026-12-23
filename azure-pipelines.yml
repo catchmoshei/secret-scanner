@@ -1,0 +1,50 @@
+# Scans the files changed in a pull request, comments on each finding and fails the build.
+#
+# Azure Repos does not start this from the YAML. Add it to the target branch instead:
+#   Branch policies > Build validation > Required
+# The build identity also needs "Contribute to pull requests" on the repository.
+
+trigger: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    fetchDepth: 0 # full history, needed to compare with the target branch
+
+  - task: UseDotNet@2
+    displayName: Install .NET SDK
+    inputs:
+      version: 10.0.x
+
+  # In other repos, publish the tool to a feed and replace this step with:
+  #   dotnet tool install SecretScanner.Cli --tool-path "$(Agent.TempDirectory)/tools" --add-source <feed-url>
+  - bash: |
+      set -euo pipefail
+      dotnet pack src/SecretScanner.Cli -o "$AGENT_TEMPDIRECTORY/packages"
+      dotnet tool install SecretScanner.Cli \
+        --tool-path "$AGENT_TEMPDIRECTORY/tools" \
+        --add-source "$AGENT_TEMPDIRECTORY/packages"
+    displayName: Build and install scanner
+
+  - bash: |
+      set -euo pipefail
+
+      # The build runs on a merge commit: parent 1 is the target branch, parent 2 is the PR branch.
+      target=$(git rev-parse --verify HEAD^1)
+      source=$(git rev-parse --verify HEAD^2)
+
+      # Use the PR branch's own files, so line numbers match what reviewers see.
+      git checkout --quiet --force "$source"
+
+      # Files added or changed by the PR. Deleted files (d) are left out.
+      git diff --name-only -z --no-renames --diff-filter=d "$target...$source" \
+        > "$AGENT_TEMPDIRECTORY/changed-files"
+
+      "$AGENT_TEMPDIRECTORY/tools/secretscan" . \
+        --changed-files "$AGENT_TEMPDIRECTORY/changed-files" --pr-comments
+    displayName: Scan changed files for secrets
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
